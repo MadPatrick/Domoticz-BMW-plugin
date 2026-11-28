@@ -52,7 +52,7 @@ Follow these steps to install the Domoticz-BMW plugin:
 
 1.  **Install required Python libraries:**
     ```bash
-    sudo pip3 install paho-mqtt json datetime
+    sudo pip3 install "paho-mqtt>=2.0"
     ```
 2.  **Navigate to the Domoticz plugin directory:**
     ```bash

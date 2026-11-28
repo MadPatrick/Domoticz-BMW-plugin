@@ -15,7 +15,7 @@ License: MIT
 from datetime import datetime
 from enum import IntEnum
 from math import radians, sin, cos, atan2, sqrt
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 # Try to import Domoticz module
 try:
@@ -33,18 +33,20 @@ class DomoticzConstants(IntEnum):
 DeviceCollection = Dict[str, Any]
 UnitCollection = Dict[int, Any]
 
-def dump_config_to_log(parameters: Dict[str, str], devices: DeviceCollection) -> None:
+def dump_config_to_log(parameters: Dict[str, str], devices: DeviceCollection, secret_keys: Iterable[str] = ('Password',)) -> None:
     """
     Dump plugin parameters and device information to the debug log.
     
     Args:
         parameters: Dictionary of plugin parameters
         devices: Dictionary of plugin devices
+        secret_keys: Parameters that are masked in the log (passwords, client secrets, ...)
     """
-    # Log non-empty parameters
+    # Log non-empty parameters (secrets masked)
     for parameter, value in parameters.items():
         if value:
-            Domoticz.Debug(f'Parameter {parameter}: {value}')
+            shown = '********' if parameter in secret_keys else value
+            Domoticz.Debug(f'Parameter {parameter}: {shown}')
     
     Domoticz.Debug(f'Got {len(devices)} devices:')
     
