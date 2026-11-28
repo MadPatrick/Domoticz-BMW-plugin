@@ -170,6 +170,12 @@ def _mask(secret: Any) -> str:
     text = str(secret or '')
     return f'...{text[-6:]}' if len(text) > 6 else '***'
 
+def _heartbeats(seconds: float) -> int:
+    """Number of heartbeats (at least 1) that covers the given number of seconds,
+    whatever heartbeat interval Domoticz uses."""
+    heartbeat = Domoticz.Heartbeat() or 10
+    return max(1, -(-int(seconds) // int(heartbeat)))
+
 class CarMovementHandler:
     """Detects if the car is currently moving based on location and time stamps."""
     VELOCITY_THRESHOLD_MPS = 2
@@ -319,6 +325,7 @@ class PollingHandler:
                 self._timestamps.append(now)
             self._timestamps.sort() # Ensure they are in order
             self._calculate_next_time_call(force_update=True)
+            self._save_state()
 
             Domoticz.Debug("BMW API reported quota exhausted. Internal state synchronized to MAX. "
                            f"Next call attempt at: {self._next_api_call_time}")
@@ -333,6 +340,8 @@ class PollingHandler:
         self._prune_old_timestamps()
         self._timestamps.append(time.time())
         self._calculate_next_time_call(force_update=True)
+        # Saved straight away so a crash or kill does not lose the quota history
+        self._save_state()
 
         Domoticz.Debug(f"API call registered. {len(self._timestamps)} calls in window. "
                        f"Next call: {self._next_api_call_time}")
@@ -862,11 +871,11 @@ class OAuth2Handler:
             elif status in ['400', '401', '403']:
                 error: str = response_data.get('error', '')
                 if error == 'authorization_pending':
-                    self.parent.runAgainOAuth = AuthenticationData.interval // Domoticz.Heartbeat()
+                    self.parent.runAgainOAuth = _heartbeats(AuthenticationData.interval)
                 elif error == 'slow_down':
                     AuthenticationData.interval += Domoticz.Heartbeat()
                     Domoticz.Debug('Request to slow down polling!')
-                    self.parent.runAgainOAuth = AuthenticationData.interval // Domoticz.Heartbeat()
+                    self.parent.runAgainOAuth = _heartbeats(AuthenticationData.interval)
                 elif error == 'expired_token':
                     Domoticz.Error('BMW CarData Authentication was not completed in the browser in due time.')
                     AuthenticationData.state_machine = Authenticate.ERROR
@@ -970,7 +979,7 @@ class OAuth2Handler:
                 text += '\n' + '=' * 60
 
                 Domoticz.Status(text)
-                self.parent.runAgainOAuth = AuthenticationData.interval // Domoticz.Heartbeat()
+                self.parent.runAgainOAuth = _heartbeats(AuthenticationData.interval)
             else:
                 # Poll for tokens
                 Domoticz.Debug('Polling for the user action to get the tokens.')
@@ -986,7 +995,7 @@ class OAuth2Handler:
                     'Content-Type': 'application/x-www-form-urlencoded'
                 }
                 self.parent.oauth2.Send( {'Verb':'POST', 'URL':CarDataURLs.TOKEN_URI, 'Data':urllib.parse.urlencode(token_data), 'Headers':headers} )
-                self.parent.runAgainOAuth = AuthenticationData.interval // Domoticz.Heartbeat()
+                self.parent.runAgainOAuth = _heartbeats(AuthenticationData.interval)
 
         if AuthenticationData.state_machine == Authenticate.REFRESH_TOKEN:
             # Request token refresh
@@ -1372,6 +1381,8 @@ class BasePlugin:
         self.streamingKeys: Dict[str, Any] = {}
         self.streamingKeysDatim: float = 0.0
         self.home_point: Union[Tuple[float, float], None] = None
+        # Units hidden by _hide_unused() during this run
+        self._hidden_units: set = set()
         # Since when the OAuth2/API state machines wait for an answer (see onHeartbeat)
         self.oauth_pending: Tuple[Any, Union[datetime, None]] = (None, None)
         self.api_pending: Tuple[Any, Union[datetime, None]] = (None, None)
@@ -1681,6 +1692,14 @@ class BasePlugin:
                               1 if self.mov_handler.is_currently_moving else 0, 
                               100 if self.mov_handler.is_currently_moving else 0)
 
+    def _hide_unused(self, unit: int) -> None:
+        """Hide a device whose data is not streamed. Done once per plugin run, so it costs no
+        database write every minute and the user can still switch the device on again."""
+        if unit in self._hidden_units:
+            return
+        self._hidden_units.add(unit)
+        update_device(False, Devices, Parameters['Name'], unit, Used=0)
+
     def update_devices(self, new_location: Union[List[float], None] = None) -> None:
         """Updates all virtual devices in Domoticz based on the latest BMW data."""
         if self.Stop:
@@ -1695,8 +1714,8 @@ class BasePlugin:
 
         # Update Mileage
         if not ( streaming_keys := self.streamingKeys.get('Mileage', None) ):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.MILEAGE, Used=0 )
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.MILEAGE_COUNTER, Used=0 )
+            self._hide_unused(UnitIdentifiers.MILEAGE)
+            self._hide_unused(UnitIdentifiers.MILEAGE_COUNTER)
         else:
             if status := self._get_status_from_streaming_keys('Mileage', [streaming_keys], int):
                 unit: str = self.bmwData[AuthenticationData.vin].get(streaming_keys, {}).get('unit', 'km')
@@ -1711,7 +1730,7 @@ class BasePlugin:
 
         # Update status of Doors
         if not ( streaming_keys := self.streamingKeys.get('Doors', None) ):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.DOORS, Used=0 )
+            self._hide_unused(UnitIdentifiers.DOORS)
         else:
             if status := self._get_status_from_streaming_keys('Doors', streaming_keys, ['OPEN', 'CLOSED', True, False]):
                 update_device( False, Devices, Parameters['Name'], UnitIdentifiers.DOORS,
@@ -1719,7 +1738,7 @@ class BasePlugin:
 
         # Update status of Windows
         if not ( streaming_keys := self.streamingKeys.get('Windows', None) ):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.WINDOWS, Used=0 )
+            self._hide_unused(UnitIdentifiers.WINDOWS)
         else:
             if status := self._get_status_from_streaming_keys('Windows', streaming_keys, ['OPEN', 'INTERMEDIATE', 'CLOSED']):
                 update_device( False, Devices, Parameters['Name'], UnitIdentifiers.WINDOWS,
@@ -1727,7 +1746,7 @@ class BasePlugin:
 
         # Update door lock status
         if not ( streaming_keys := self.streamingKeys.get('Locked', None) ):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.CAR, Used=0 )
+            self._hide_unused(UnitIdentifiers.CAR)
         else:
             status = self._get_status_from_streaming_keys('Locked', [streaming_keys], ['SECURED', 'LOCKED', 'UNLOCKED', 'SELECTIVELOCKED'])
             if status:
@@ -1740,7 +1759,7 @@ class BasePlugin:
 
         # Location data is available 
         if not ( streaming_keys := self.streamingKeys.get('Location', None) ):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.HOME, Used=0 )
+            self._hide_unused(UnitIdentifiers.HOME)
         else:
             if new_location and self.home_point:
                 home_point: Tuple[float, float] = self.home_point
@@ -1762,7 +1781,7 @@ class BasePlugin:
             # Driving status is calculated via the workaround (workaround_driving) when only
             # the location is streamed; hide the device only when neither key is available
             if not self.streamingKeys.get('Location', None):
-                update_device( False, Devices, Parameters['Name'], UnitIdentifiers.DRIVING, Used=0 )
+                self._hide_unused(UnitIdentifiers.DRIVING)
         else:
             if status := self._get_status_from_streaming_keys('Driving', [streaming_keys], bool):
                 update_device(False, Devices, Parameters['Name'], UnitIdentifiers.DRIVING,
@@ -1770,7 +1789,7 @@ class BasePlugin:
 
         # Update Remaining fuel range
         if not ( streaming_keys := self.streamingKeys.get('RemainingRangeTotal', None) ):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.REMAIN_RANGE_TOTAL, Used=0 )
+            self._hide_unused(UnitIdentifiers.REMAIN_RANGE_TOTAL)
         else:
             if status := self._get_status_from_streaming_keys('RemainingRangeTotal', [streaming_keys], int):
                 unit: str = self.bmwData[AuthenticationData.vin].get(streaming_keys, {}).get('unit', 'km')
@@ -1781,7 +1800,7 @@ class BasePlugin:
 
         # Update Remaining electric range
         if not ( streaming_keys := self.streamingKeys.get('RemainingRangeElec', None) ):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.REMAIN_RANGE_ELEC, Used=0 )
+            self._hide_unused(UnitIdentifiers.REMAIN_RANGE_ELEC)
         else:
             if status := self._get_status_from_streaming_keys('RemainingRangeElec', [streaming_keys], int):
                 unit: str = self.bmwData[AuthenticationData.vin].get(streaming_keys, {}).get('unit', 'km')
@@ -1792,7 +1811,7 @@ class BasePlugin:
 
         # Update Battery Percentage
         if not ( streaming_keys := self.streamingKeys.get('BatteryLevel', None) ):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.BAT_LEVEL, Used=0 )
+            self._hide_unused(UnitIdentifiers.BAT_LEVEL)
         else:
             if status := self._get_status_from_streaming_keys('BatteryLevel', [streaming_keys], int):
                 update_device(False, Devices, Parameters['Name'], UnitIdentifiers.BAT_LEVEL,
@@ -1800,7 +1819,7 @@ class BasePlugin:
 
         # Update Electric charging status
         if not ( streaming_keys := self.streamingKeys.get('Charging', None) ):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.CHARGING, Used=0 )
+            self._hide_unused(UnitIdentifiers.CHARGING)
         else:
             if status := self._get_status_from_streaming_keys('Charging', [streaming_keys], 
                                                                ['NOCHARGING', 'INITIALIZATION', 
@@ -1814,7 +1833,7 @@ class BasePlugin:
 
         # Update Charging Time (minutes)
         if not ( streaming_keys := self.streamingKeys.get('ChargingTime', None) ):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.CHARGING_REMAINING, Used=0 )
+            self._hide_unused(UnitIdentifiers.CHARGING_REMAINING)
         else:
             if get_device_n_value(Devices, Parameters['Name'], UnitIdentifiers.CHARGING):
                 if status := self._get_status_from_streaming_keys('ChargingTime', [streaming_keys], int):
@@ -1825,7 +1844,7 @@ class BasePlugin:
 
         # Update climatization (pre-heating/cooling) status
         if not ( streaming_keys := self.streamingKeys.get('Climatization', None) ):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.CLIMATE, Used=0 )
+            self._hide_unused(UnitIdentifiers.CLIMATE)
         else:
             if status := self._get_status_from_streaming_keys('Climatization', [streaming_keys], bool):
                 update_device(False, Devices, Parameters['Name'], UnitIdentifiers.CLIMATE,
@@ -1838,7 +1857,7 @@ class BasePlugin:
         )
         if not ( streaming_keys := self.streamingKeys.get('TirePressure', None) ):
             for tire_unit in tire_units:
-                update_device( False, Devices, Parameters['Name'], tire_unit, Used=0 )
+                self._hide_unused(tire_unit)
         else:
             if (status := self._get_status_from_streaming_keys('TirePressure', streaming_keys, (int, float))) and len(status) == len(streaming_keys) == len(tire_units):
                 # BMW CarData reports tire pressure in kPa; convert to bar (1 bar = 100 kPa)

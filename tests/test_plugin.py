@@ -348,6 +348,43 @@ class PollingHandlerTests(PluginTestCase):
         self.assertGreater(ph.next_call_time, datetime.now() + timedelta(hours=20))
 
 
+    def test_quota_history_saved_on_every_call(self):
+        ph = self.plugin.PollingHandler(self.P)
+        ph.register_api_call()
+        ph.register_api_call()
+        self.assertEqual(len(DomoticzEx.CONFIG['polling_handler']['timestamps']), 2)
+
+
+class LowFindingsTests(PluginTestCase):
+
+    def test_unused_device_hidden_once_and_can_be_switched_on_again(self):
+        client = self.start_connected()
+        windows = self.unit(self.U.WINDOWS)
+        client.fake_message(self.msg({'vehicle.travelledDistance': {'value': 1, 'unit': 'km'}}))
+        self.hb()
+        self.assertEqual(windows.Used, 0)
+        windows.Used = 1                 # user switches it on in Domoticz
+        updates = windows.updates
+        for i in range(3):
+            client.fake_message(self.msg({'vehicle.travelledDistance': {'value': 2 + i, 'unit': 'km'}}))
+            self.hb()
+        self.assertEqual(windows.Used, 1)
+        self.assertEqual(windows.updates, updates)
+
+    def test_heartbeats_follow_the_domoticz_heartbeat(self):
+        orig = DomoticzEx.Heartbeat
+        try:
+            DomoticzEx.Heartbeat = lambda v=None: 30
+            self.assertEqual(self.plugin._heartbeats(5), 1)
+            self.assertEqual(self.plugin._heartbeats(60), 2)
+            self.assertEqual(self.plugin._heartbeats(61), 3)
+            DomoticzEx.Heartbeat = lambda v=None: 10
+            self.assertEqual(self.plugin._heartbeats(5), 1)
+            self.assertEqual(self.plugin._heartbeats(60), 6)
+        finally:
+            DomoticzEx.Heartbeat = orig
+
+
 class ToolsTests(unittest.TestCase):
 
     def test_dump_config_masks_secrets(self):
