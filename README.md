@@ -52,7 +52,7 @@ Follow these steps to install the Domoticz-BMW plugin:
 
 1.  **Install required Python libraries:**
     ```bash
-    sudo pip3 install paho-mqtt json datetime
+    sudo pip3 install "paho-mqtt>=2.0"
     ```
 2.  **Navigate to the Domoticz plugin directory:**
     ```bash
@@ -199,3 +199,6 @@ The QR codes comply the EPC069-12 European Standard for SEPA Credit Transfers ([
 ### 6.2 Via PayPal
 
 [![Donate via PayPal](https://www.paypalobjects.com/en_US/BE/i/btn/btn_donateCC_LG.gif)](https://www.paypal.com/cgi-bin/webscr?cmd=_s-xclick&hosted_button_id=AT4L7ST55JR4A)
+
+## Tests
+Offline tests (no BMW account or Domoticz needed): `python3 -m unittest discover -s tests -v`. See `tests/README.md`.

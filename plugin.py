@@ -8,14 +8,14 @@ It uses the offical BMW's API (CarData) and creates
 corresponding devices in Domoticz.
 
 Author: Filip Demaertelaere
-Version: 5.2.4
+Version: 5.3.0
 License: MIT
 """
 """
-<plugin key="Bmw" name="BMW CarData" author="Filip Demaertelaere" version="5.2.4" externallink="https://github.com/FilipDem/Domoticz-BMW-plugin">
+<plugin key="Bmw" name="BMW CarData" author="Filip Demaertelaere" version="5.3.0" externallink="https://github.com/FilipDem/Domoticz-BMW-plugin">
     <description>
         <h2>BMW CarData Plugin</h2>
-        <p>Version 5.2.4</p>
+        <p>Version 5.3.0</p>
         <br/>
         <h2>Introduction</h2>
         <p>The BMW CarData plugin provides a robust and seamless integration of your BMW vehicle with the Domoticz home automation system, essentially transforming Domoticz into a comprehensive command center for your car.</p>
@@ -69,6 +69,7 @@ import secrets
 import urllib.parse
 import json
 import time
+import queue
 from typing import Any, Dict, List, Type, Union, Tuple
 from datetime import datetime, timedelta
 import paho.mqtt.client as mqtt
@@ -123,7 +124,6 @@ class CarDataURLs(str, Enum):
     API_PORT = '443'
     API_VERSION = 'v1'
     DEVICE_CODE_URI = '/gcdm/oauth/device/code'
-    DEVICE_CODE_LINK = 'https://customer.bmwgroup.com/oneid/link'
     TOKEN_URI = '/gcdm/oauth/token'
     CONTAINER_URI = '/customers/containers'
     GET_TELEMATICDATA_URI = '/customers/vehicles/{vin}/telematicData'
@@ -143,7 +143,6 @@ class API(IntEnum):
     CREATE_CONTAINER = auto()
     DELETE_CONTAINER = auto()
     GET_CONTAINER = auto()
-    LIST_CONTAINER = auto()
     ERROR = auto()
 
 class APIData:
@@ -159,6 +158,23 @@ _STREAMING_KEY_FILE = 'Bmw_keys_streaming.json'
 
 # Filename to indicate to reset quota
 _RESET_FILE = 'hardware_reset.txt'
+
+# Time (seconds) an authentication or container request may stay unanswered
+_OAUTH_PENDING_TIMEOUT_SEC = 120
+_API_PENDING_TIMEOUT_SEC = 600
+
+def _mask(secret: Any) -> str:
+    """Show only the last 6 characters of a token/password for the log."""
+    if isinstance(secret, dict):
+        return str({k: (_mask(v) if k == 'token' else v) for k, v in secret.items()})
+    text = str(secret or '')
+    return f'...{text[-6:]}' if len(text) > 6 else '***'
+
+def _heartbeats(seconds: float) -> int:
+    """Number of heartbeats (at least 1) that covers the given number of seconds,
+    whatever heartbeat interval Domoticz uses."""
+    heartbeat = Domoticz.Heartbeat() or 10
+    return max(1, -(-int(seconds) // int(heartbeat)))
 
 class CarMovementHandler:
     """Detects if the car is currently moving based on location and time stamps."""
@@ -250,12 +266,11 @@ class PollingHandler:
         self._timestamps: List[float] = []
         self._next_api_call_time: datetime = datetime.now()
         
-    def load_state(self, force_cold: bool = False) -> None:
+    def load_state(self) -> None:
         """Loads persistent state. If empty, estimates today's usage to prevent API bans."""
 
-        if not force_cold:
-            state = get_config_item_db(key='polling_handler', default={})
-            self._timestamps = state.get('timestamps', [])
+        state = get_config_item_db(key='polling_handler', default={})
+        self._timestamps = state.get('timestamps', [])
 
         if not self._timestamps:
             # COLD START: We have no history. Let's estimate usage to be safe.
@@ -294,11 +309,6 @@ class PollingHandler:
         """Public method to save state on plugin stop."""
         self._save_state()
 
-    def force_cold_start(self) -> None:
-        """Public method to ignore the data in the hardware settings."""
-        self._timestamps = []
-        self.load_state(force_cold=True)
-
     def set_quota_exhausted(self) -> None:
         """
         Force the internal state to 'exhausted' if the BMW API returns a quota error.
@@ -315,6 +325,7 @@ class PollingHandler:
                 self._timestamps.append(now)
             self._timestamps.sort() # Ensure they are in order
             self._calculate_next_time_call(force_update=True)
+            self._save_state()
 
             Domoticz.Debug("BMW API reported quota exhausted. Internal state synchronized to MAX. "
                            f"Next call attempt at: {self._next_api_call_time}")
@@ -329,6 +340,8 @@ class PollingHandler:
         self._prune_old_timestamps()
         self._timestamps.append(time.time())
         self._calculate_next_time_call(force_update=True)
+        # Saved straight away so a crash or kill does not lose the quota history
+        self._save_state()
 
         Domoticz.Debug(f"API call registered. {len(self._timestamps)} calls in window. "
                        f"Next call: {self._next_api_call_time}")
@@ -346,18 +359,13 @@ class PollingHandler:
         return self._next_api_call_time
 
     @property
-    def last_call_time(self) -> datetime:
-        """Returns the last call time without recalculating."""
-        return self._timestamps[-1]
-
-    @property
     def used_quota(self) -> int:
         """Returns the number of calls made in the last 24 hours."""
         self._prune_old_timestamps()
         return len(self._timestamps)
 
     @property
-    def get_quota_list(self) -> datetime:
+    def get_quota_list(self) -> List[str]:
         """Returns the list of registered API timestamps."""
         return [datetime.fromtimestamp(apiDatim).strftime('%Y-%m-%d %H:%M') for apiDatim in self._timestamps]
 
@@ -445,6 +453,7 @@ class MqttClientHandler:
     Handles all MQTT logic for connecting to the BMW CarData streaming service.
     Requires access to parent's state variables for tokens, data storage, and control flow.
     """
+    CONNECT_STUCK_SEC = 120 # A connection attempt without result after this time is restarted
     MQTT_KEEP_ALIVE = 45 # I found out by testing that BMW disconnects after 60 seconds if no keep_alive received.
     THROTTLE_INTERVAL_SEC = 10 # Throttle timer from mqtt messages
     RECONNECTION_PAUSE_TIME_MIN = 15
@@ -464,6 +473,11 @@ class MqttClientHandler:
         self.time_next_connect_after_critical_disconnect = None
         self.connection_errors: int = 0
         self.broker_errors: int = 0 # Consecutive CONNACK refusals by the BMW CarData broker
+        self.connect_started_at: Union[datetime, None] = None
+        # Paho callbacks run in the paho network thread. They never touch the plugin
+        # state directly: messages and clean-up requests go through this queue and are
+        # handled by process_events() in onHeartbeat (main thread).
+        self.events: queue.Queue = queue.Queue()
 
     def is_mqtt_active(self) -> bool:
         """ Check if there was MQTT activity during the last time period """
@@ -496,8 +510,13 @@ class MqttClientHandler:
 
         # Check if there is already a connection in progress
         if self.mqtt_client is not None:
-            Domoticz.Debug("MQTT connection attempt already in progress, skipping this heartbeat cycle.")
-            return False
+            if self.connect_started_at and (datetime.now() - self.connect_started_at).total_seconds() > self.CONNECT_STUCK_SEC:
+                # Eg. no network at boot: paho would only retry after 10-30 minutes
+                Domoticz.Debug(f"MQTT connection attempt without result since {self.connect_started_at}: restarting it.")
+                self.disconnect_mqtt()
+            else:
+                Domoticz.Debug("MQTT connection attempt already in progress, skipping this heartbeat cycle.")
+                return False
 
         # No MQTT credentials available; finish first authentication process
         if AuthenticationData.state_machine != Authenticate.DONE:
@@ -509,20 +528,16 @@ class MqttClientHandler:
         if self.time_next_connect_after_critical_disconnect:
             if datetime.now() < self.time_next_connect_after_critical_disconnect:
                 Domoticz.Debug(f'Wait to connect to MQTT due to errors. Next connection at {self.time_next_connect_after_critical_disconnect}.')
-                # Safety check: stop loop if client exists during cooldown
-                client = getattr(self, 'mqtt_client', None)
-                if client:
-                    try:
-                        client.loop_stop()
-                    except:
-                        pass
                 return False
             else:
                 self.time_next_connect_after_critical_disconnect = None
 
         # Get username and password
+        if 'id_token' not in self.parent.tokens:
+            Domoticz.Debug('MQTT cannot start yet: no ID token available (refresh pending).')
+            return False
         try:
-            Domoticz.Debug(f"Getting mqtt password from id_token {self.parent.tokens['id_token']}.")
+            Domoticz.Debug(f"Getting mqtt password from id_token {_mask(self.parent.tokens['id_token'])}.")
             id_token: str = self.parent.tokens['id_token']['token']
             username: str = self.parent.auth_handler.mqtt_username
         except (ValueError, KeyError) as e:
@@ -541,10 +556,12 @@ class MqttClientHandler:
         self.mqtt_client.on_subscribe = self.onMqttSubscribe
         self.mqtt_client.on_disconnect = self.onMqttDisconnect
         self.mqtt_client.on_log = self.onMqttLog
+        self.mqtt_client.on_connect_fail = self.onMqttConnectFail
 
         self.mqtt_client.tls_set()
         self.mqtt_client.username_pw_set(username, id_token)
-        # Be sure automatic connects by the mqtt loop are slower than reconnects triggered by heartbeat
+        # Paho only retries by itself while the first connection is not yet made; after a
+        # disconnect the loop is stopped and the heartbeat reconnects (see CONNECT_STUCK_SEC).
         self.mqtt_client.reconnect_delay_set(min_delay=600, max_delay=1800)
 
         if self.parent.loggingLevel == 0: 
@@ -556,18 +573,22 @@ class MqttClientHandler:
         try:
             connect_properties = mqtt.Properties(mqtt.PacketTypes.CONNECT)
             connect_properties.SessionExpiryInterval = 3600
-            Domoticz.Debug(f'Set up connection to MQTT broker with username {username} and password {id_token} (keep_alive={self.MQTT_KEEP_ALIVE}s)...')
+            Domoticz.Debug(f'Set up connection to MQTT broker with username {username} and password {_mask(id_token)} (keep_alive={self.MQTT_KEEP_ALIVE}s)...')
             self.mqtt_client.connect_async(CarDataURLs.MQTT_HOST, int(CarDataURLs.MQTT_PORT), keepalive=self.MQTT_KEEP_ALIVE, clean_start=False, properties=connect_properties)
             Domoticz.Debug('Start MQTT client loop...')
             self.mqtt_client.loop_start()
-            self.connection_errors = 0
+            self.connect_started_at = datetime.now()
             return True
 
         except Exception as e:
+            # The counter is only reset by a successful connection (onMqttConnect)
             self.connection_errors += 1
+            self.disconnect_mqtt()
             if self.connection_errors > 3:
                 self.time_next_connect_after_critical_disconnect = datetime.now() + timedelta(minutes=self.RECONNECTION_PAUSE_TIME_MIN)
                 Domoticz.Error(f"Error #{self.connection_errors} connecting to BMW CarData MQTT broker: {e}. Waiting {self.RECONNECTION_PAUSE_TIME_MIN} minutes to reconnect until {self.time_next_connect_after_critical_disconnect}.")
+            else:
+                Domoticz.Debug(f"Error #{self.connection_errors} connecting to BMW CarData MQTT broker: {e}.")
             return False
 
     def disconnect_mqtt(
@@ -601,13 +622,53 @@ class MqttClientHandler:
             except Exception as e:
                 Domoticz.Error(f"Error during MQTT disconnect: {e}")
             finally:
-                # Safely clear the global reference
-                self.mqtt_client = None
+                # Only clear the reference if no newer client was created meanwhile
+                if self.mqtt_client is client:
+                    self.mqtt_client = None
+                    self.connect_started_at = None
 
         if reconnect:
             # Short pause
             time.sleep(1.0)
             self.connect_mqtt()
+
+    def _request_cleanup(self, client: mqtt.Client) -> None:
+        """Called from the paho thread: stop that client's loop and let the main thread clean up."""
+        try:
+            client.loop_stop()   # From the paho thread this only flags the loop to end
+        except Exception:
+            pass
+        self.events.put(('cleanup', client))
+
+    def process_events(self) -> bool:
+        """
+        Main thread (onHeartbeat): apply what the paho thread queued.
+        Returns True when new vehicle data was merged into bmwData.
+        """
+        new_data = False
+        # Only what is queued now: a busy stream can never keep the heartbeat busy
+        for _ in range(self.events.qsize()):
+            try:
+                event = self.events.get_nowait()
+            except queue.Empty:
+                break
+            kind = event[0]
+            if kind == 'data':
+                _, vin, data = event
+                self.parent.bmwData.setdefault(vin, {}).update(data)
+                new_data = True
+            elif kind == 'mqtt_update':
+                self.parent.polling_handler.register_mqtt_update()
+            elif kind == 'cleanup':
+                _, client = event
+                if self.mqtt_client is client:
+                    self.disconnect_mqtt()
+        return new_data
+
+    def onMqttConnectFail(self, client: mqtt.Client, userdata: Dict[str, Any]) -> None:
+        """MQTT callback when the (first) connection attempt fails (eg. no network)."""
+        Domoticz.Debug('MQTT connection attempt failed; will retry at the next heartbeat.')
+        self._request_cleanup(client)
 
     def onMqttConnect(
         self, 
@@ -621,14 +682,15 @@ class MqttClientHandler:
 
         # Success
         if rc == 0:
-            #Domoticz.Status(f'Connected to MQTT broker successfully with userdata: {userdata} - flags: {flags} - rc: {rc} - properties: {properties}')
             Domoticz.Debug(f'Connected to MQTT broker successfully with userdata: {userdata} - flags: {flags} - rc: {rc} - properties: {properties}')
+            self.connection_errors = 0
+            self.connect_started_at = None
             if self.broker_errors:
                 Domoticz.Status(f'BMW CarData MQTT connection restored after {self.broker_errors} refused connection attempt(s).')
                 self.broker_errors = 0
 
             if hasattr(flags, 'session_present') and flags.session_present:
-                Domoticz.Debug(f'Subscriptions were kept by BMW CarData MQTT broker: no need to resubscribe!')
+                Domoticz.Debug('Subscriptions were kept by BMW CarData MQTT broker: no need to resubscribe!')
             else:
                 topic: str = f'{self.parent.auth_handler.mqtt_username}/{AuthenticationData.vin}'
                 client.subscribe(topic, qos=1)
@@ -644,15 +706,8 @@ class MqttClientHandler:
 
         # Bad username/password, Not authorized, Quota exceeded
         elif rc in (134, 135, 151):
-            # Direct stop of the background thread
-            client.loop_stop() 
-            # Clean up internal socket state, even if connection failed
-            try:
-                client.disconnect()
-            except:
-                pass # Ignore errors if already disconnected
-            # Clean up our own handler and set the error state
-            self.disconnect_mqtt()
+            # Stop this client; the main thread cleans it up (never from the paho thread)
+            self._request_cleanup(client)
             Domoticz.Error(f'BMW CarData MQTT connection error ({rc}): refreshing tokens to reconnect...')
             AuthenticationData.state_machine = Authenticate.ERROR
             
@@ -664,15 +719,8 @@ class MqttClientHandler:
             self.time_next_connect_after_critical_disconnect = datetime.now() + timedelta(minutes=pause_min)
             reason_string = getattr(properties, 'ReasonString', None) if properties else None
             rc_value = getattr(rc, 'value', rc)
-            # Direct stop of the background thread
-            client.loop_stop() 
-            # Clean up internal socket state, even if connection failed
-            try:
-                client.disconnect()
-            except:
-                pass # Ignore errors if already disconnected
-            # Clean up our own handler and set the error state
-            self.disconnect_mqtt()
+            # Stop this client; the main thread cleans it up (never from the paho thread)
+            self._request_cleanup(client)
             log_msg: str = (f"BMW CarData MQTT broker refused connection #{self.broker_errors} ({rc}, code {rc_value}"
                             f"{f' - {reason_string}' if reason_string else ''}). "
                             f"Waiting {pause_min} minutes to reconnect until {self.time_next_connect_after_critical_disconnect:%Y-%m-%d %H:%M:%S}. "
@@ -696,25 +744,18 @@ class MqttClientHandler:
             data: Dict[str, Any] = json.loads(msg.payload.decode())
             Domoticz.Debug(f'Received message on {msg.topic}: {data}')
             
-            # Populate BMW Data structure with received information
+            # This callback runs in the paho thread: the data is handed to the main
+            # thread (process_events in onHeartbeat), which merges it into bmwData
+            # and updates the devices on that same heartbeat.
             vin: str = data.get('vin')
-            if vin:
-                if vin not in self.parent.bmwData:
-                    self.parent.bmwData[vin] = {}
-                for key, value in data.get('data', {}).items(): 
-                    self.parent.bmwData[vin][key] = value 
-                # New data (location, charging, doors, ...) is processed on the next
-                # heartbeat instead of waiting for the regular one-minute device update.
-                # This callback runs in the paho thread, so the devices are not updated from here.
-                if data.get('data'):
-                    self.parent.runAgainDeviceUpdate = 1
+            if vin and data.get('data'):
+                self.events.put(('data', vin, dict(data['data'])))
 
             # Throttled Registration of MQTT update
             now = datetime.now()
             if (now - self.time_last_message_received).total_seconds() > self.THROTTLE_INTERVAL_SEC:
                 self.time_last_message_received = now
-                self.parent.polling_handler.register_mqtt_update()
-                #Domoticz.Status('BMW CarData MQTT data received (throttling!)...')
+                self.events.put(('mqtt_update',))
 
         except json.JSONDecodeError:
             Domoticz.Debug(f'Received non-JSON message: {msg.payload.decode()}')
@@ -746,18 +787,12 @@ class MqttClientHandler:
 
         # Check for clean disconnect (rc=0) 
         if rc == 0:
-            #Domoticz.Status(f'Normal disconnection from MQTT broker ({rc})')
             Domoticz.Debug(f'Normal disconnection from MQTT broker ({rc}).')
-            # Only reconnect if decent reconnection was done
-            #if reconnect:
-            #    self.connect_mqtt()
         # Disconnect due to keep alive timout
         elif rc == 141:
-            #Domoticz.Status(f'Disconnection from MQTT broker due to keep-alive mechanism: {rc}.')
             Domoticz.Debug(f'Disconnection from MQTT broker due to keep-alive mechanism: {rc}.')
         # Bad username/password, Not authorized
         elif rc in (134, 135):
-            #Domoticz.Status(f'Disconnection from MQTT broker ({rc}): possible token expiration - checking token validity...')
             Domoticz.Debug(f'Disconnection from MQTT broker ({rc}): possible token expiration - checking token validity...')
             if self.parent.auth_handler._is_token_expired('id_token'):
                 Domoticz.Debug('ID token has expired, will refresh on next connection attempt')
@@ -769,12 +804,10 @@ class MqttClientHandler:
                     ReasonString = properties.ReasonString
                 if hasattr(properties, 'ServerReference'):
                     ServerReference = properties.ServerReference
-            #Domoticz.Status(f'Unexpected disconnection from MQTT broker: {rc} ({ReasonString} - {ServerReference}).')
             Domoticz.Debug(f'Unexpected disconnection from MQTT broker: {rc} ({ReasonString} - {ServerReference}).')
-            #MQTT Client automatically reconnects by its loop with a backoff mechanism
 
-        # Be sure all is cleaned up and mqtt_client is set to None to allow reconnections
-        self.disconnect_mqtt(reconnect=False)
+        # Clean up on the main thread (mqtt_client set to None) so the heartbeat reconnects
+        self._request_cleanup(client)
 
     def onMqttLog(
         self,
@@ -806,7 +839,11 @@ class OAuth2Handler:
         try:
             response_data: Dict[str, Any] = json.loads(data['Data'])
         except (KeyError, json.JSONDecodeError):
-            Domoticz.Status(f"OAuth2 (internal state={AuthenticationData.state_machine}) response data invalid and neglected ({data}).")
+            if AuthenticationData.state_machine == Authenticate.REFRESH_TOKEN:
+                # Eg. an HTML error page of a BMW gateway: the refresh token itself is fine
+                self.refresh_failed_temporarily(f'invalid response ({status})')
+                return
+            Domoticz.Status(f"OAuth2 (internal state={AuthenticationData.state_machine}) response data invalid and neglected ({status}).")
             AuthenticationData.state_machine = Authenticate.ERROR
             return
 
@@ -834,11 +871,11 @@ class OAuth2Handler:
             elif status in ['400', '401', '403']:
                 error: str = response_data.get('error', '')
                 if error == 'authorization_pending':
-                    self.parent.runAgainOAuth = AuthenticationData.interval // Domoticz.Heartbeat()
+                    self.parent.runAgainOAuth = _heartbeats(AuthenticationData.interval)
                 elif error == 'slow_down':
                     AuthenticationData.interval += Domoticz.Heartbeat()
                     Domoticz.Debug('Request to slow down polling!')
-                    self.parent.runAgainOAuth = AuthenticationData.interval // Domoticz.Heartbeat()
+                    self.parent.runAgainOAuth = _heartbeats(AuthenticationData.interval)
                 elif error == 'expired_token':
                     Domoticz.Error('BMW CarData Authentication was not completed in the browser in due time.')
                     AuthenticationData.state_machine = Authenticate.ERROR
@@ -865,10 +902,23 @@ class OAuth2Handler:
                     Domoticz.Debug('Not yet connected to BMW CarData MQTT... Start new connection!')
                     self.parent.mqtt_handler.connect_mqtt()
                 self.parent.runAgainOAuth = DomoticzConstants.MINUTE
-            else:
-                Domoticz.Debug(f"Error refreshing tokens ({status}): {response_data}. Restarting authentication...")
+            elif status in ('400', '401'):
+                # Refresh token rejected (eg. invalid_grant): a new login in the browser is required
+                Domoticz.Status(f"BMW CarData refresh token rejected ({status}: {response_data.get('error', '')}). Restarting authentication...")
                 AuthenticationData.state_machine = Authenticate.OAUTH2
                 self.authenticate()
+            else:
+                # Temporary problem (5xx, rate limit, ...): keep the tokens and retry later
+                self.refresh_failed_temporarily(f"{status}: {response_data.get('error', response_data)}")
+
+    def refresh_failed_temporarily(self, reason: str) -> None:
+        """A token refresh failed for a temporary reason: keep the refresh token and retry in a minute."""
+        Domoticz.Status(f'BMW CarData token refresh failed temporarily ({reason}); retrying in 1 minute.')
+        if self.parent.oauth2.Connected():
+            self.parent.oauth2.Disconnect()
+        # DONE with an expiring/missing id_token: the heartbeat calls _ensure_valid_id_token() again
+        AuthenticationData.state_machine = Authenticate.DONE
+        self.parent.runAgainOAuth = DomoticzConstants.MINUTE
 
     def authenticate(self, data: Dict[str, Any]=None) -> bool:
         """Perform OAuth2 Device Code Flow authentication based on current state."""
@@ -929,7 +979,7 @@ class OAuth2Handler:
                 text += '\n' + '=' * 60
 
                 Domoticz.Status(text)
-                self.parent.runAgainOAuth = AuthenticationData.interval // Domoticz.Heartbeat()
+                self.parent.runAgainOAuth = _heartbeats(AuthenticationData.interval)
             else:
                 # Poll for tokens
                 Domoticz.Debug('Polling for the user action to get the tokens.')
@@ -945,7 +995,7 @@ class OAuth2Handler:
                     'Content-Type': 'application/x-www-form-urlencoded'
                 }
                 self.parent.oauth2.Send( {'Verb':'POST', 'URL':CarDataURLs.TOKEN_URI, 'Data':urllib.parse.urlencode(token_data), 'Headers':headers} )
-                self.parent.runAgainOAuth = AuthenticationData.interval // Domoticz.Heartbeat()
+                self.parent.runAgainOAuth = _heartbeats(AuthenticationData.interval)
 
         if AuthenticationData.state_machine == Authenticate.REFRESH_TOKEN:
             # Request token refresh
@@ -1051,7 +1101,7 @@ class OAuth2Handler:
                 AuthenticationData.state_machine = Authenticate.OAUTH2
             self.authenticate()
         else:
-            Domoticz.Debug(f"ID token still valid until {self.parent.tokens['id_token']['expires_at']} (complete token: {self.parent.tokens['id_token']})...")
+            Domoticz.Debug(f"ID token still valid until {self.parent.tokens['id_token']['expires_at']}.")
 
     def _save_tokens_selective(self) -> None:
         """Saves only persistent tokens (refresh token, gcid) to the Domoticz database."""
@@ -1065,7 +1115,7 @@ class OAuth2Handler:
         if 'scope' in self.parent.tokens:
             persistent_tokens['scope'] = self.parent.tokens['scope']
 
-        Domoticz.Debug(f'Tokens stored to database: {persistent_tokens}')
+        Domoticz.Debug(f"Tokens stored to database (refresh token {_mask(persistent_tokens.get('refresh_token'))}).")
         set_config_item_db(key='tokens', value=persistent_tokens)
 
     def _load_tokens(self) -> bool:
@@ -1073,13 +1123,13 @@ class OAuth2Handler:
 
         self.parent.tokens = get_config_item_db(key='tokens', default={})
         if self.parent.tokens:
-            Domoticz.Debug(f'Tokens loaded from database: {self.parent.tokens}')
+            Domoticz.Debug(f"Tokens loaded from database (refresh token {_mask(self.parent.tokens.get('refresh_token'))}).")
             if self.parent.tokens.get('client_id', '') != AuthenticationData.client_id:
-                Domoticz.Debug(f'Client_id changed: tokens from database do not correspond and will be erased!')
+                Domoticz.Debug('Client_id changed: tokens from database do not correspond and will be erased!')
                 return False
             return True
 
-        Domoticz.Debug(f'Tokens not loaded from database.')
+        Domoticz.Debug('Tokens not loaded from database.')
         return False
 
     def _is_token_expired(self, token_key: str) -> bool:
@@ -1140,21 +1190,14 @@ class CarDataAPIHandler:
             set_config_item_db(key='container', value=container)
             APIData.container_id = container
             Domoticz.Status(f'New container with BMW CarData keys created: {container} supporting the following CarData keys: {container_keys}.')
-            # List all existing containers
-            self._list_container()
-
-        # Successfully retrieved the list of containers
-        elif response_data and APIData.state_machine == API.LIST_CONTAINER and status == '200':
-            Domoticz.Debug(f"Container data received: {response_data}")
-            containerData: List[Dict] = response_data.get('containers', [])
-            Domoticz.Status(f'List of existing containers with BMW CarData keys: {containerData}')
-            # Get telematic data based on container
+            # Get telematic data based on the new container
             self._get_telematic_data()
 
         # Correct answer on container deletion
         # status 208 and CU-122 is returned when containter is already set for deletion
         # Answer does not return any JSON data
-        elif APIData.state_machine == API.DELETE_CONTAINER and (status == '204' or status == '208'):
+        # status 404: container does not exist (anymore), so it counts as deleted
+        elif APIData.state_machine == API.DELETE_CONTAINER and status in ('204', '208', '404'):
             erase_config_item_db(key='container')
             APIData.container_id = None
             # Create new container
@@ -1166,6 +1209,9 @@ class CarDataAPIHandler:
             if response_data.get('exveErrorId', None) == 'CU-429':
                 Domoticz.Status(f'BMW CarData API messages received that quota is fully exhausted; overruling internal state ({self.parent.polling_handler.used_quota} API calls made last 24h).')
                 self.parent.polling_handler.set_quota_exhausted()
+            # Restart from the container check at the next allowed poll (also when
+            # the quota error came during container creation/deletion)
+            APIData.state_machine = API.ERROR
 
         # Application error is raised when there is no access to the container
         # exveErrorId="CU-105"; exveErrorMsg="No permission for specified containerId"; exveNote="This application error is raised when access to the containerId used is not permitted. Reasons are that the containerId is not allocated to the user or it does not exist. Use the GET /customers/containers endpoint to retrieve the identifier."
@@ -1174,6 +1220,9 @@ class CarDataAPIHandler:
                 Domoticz.Status(f"BMW CarData API messages indicates problem with BMW CarData container access ({response_data.get('exveErrorMsg', None)}). Creating a new container...")
                 # Create new container
                 self._create_container()
+            else:
+                Domoticz.Error(f"BMW CarData API access denied (403): [{response_data.get('exveErrorId', '')}] {response_data.get('exveErrorMsg', '')}")
+                APIData.state_machine = API.ERROR
 
         # Errors not specifically handled
         else:
@@ -1188,9 +1237,9 @@ class CarDataAPIHandler:
                 Domoticz.Status(f"{log_msg} - temporary BMW server error, will retry at next poll")
             else:
                 Domoticz.Error(log_msg)
-            # Reset state machine in case of error in listing container as the list of containers is only informative
-            if APIData.state_machine == API.LIST_CONTAINER:
-                APIData.state_machine = API.GET_CONTAINER
+            # Never stay stuck in CREATE/DELETE_CONTAINER: the next allowed poll starts
+            # again with the container check (poll_telematic_data)
+            APIData.state_machine = API.ERROR
 
     def poll_telematic_data(self) -> bool:
         """Checks for the container ID and either creates it or requests telematic data."""
@@ -1262,13 +1311,16 @@ class CarDataAPIHandler:
 
             # Register this as a successful API call
             self.parent.polling_handler.register_api_call()
+        else:
+            Domoticz.Error(f'No BMW CarData keys found in {_STREAMING_KEY_FILE} for VIN {AuthenticationData.vin}: no container can be created.')
+            APIData.state_machine = API.ERROR
 
-    def _delete_container(self, container_id: str = None) -> None:
+    def _delete_container(self) -> None:
         """Sends an HTTP DELETE request to the BMW API to delete a CarData container."""
 
         APIData.state_machine = API.DELETE_CONTAINER
 
-        del_container_id = container_id if container_id else APIData.container_id.get('containerId', None)
+        del_container_id = APIData.container_id.get('containerId', None)
 
         if del_container_id:
             headers: Dict[str, str] = {
@@ -1283,25 +1335,11 @@ class CarDataAPIHandler:
 
             # Register this as a successful API call
             self.parent.polling_handler.register_api_call()
-
-    def _list_container(self) -> None:
-        """Sends an HTTP GET request to the BMW API to receive a list of current CarData containers."""
-
-        APIData.state_machine = API.LIST_CONTAINER
-
-        if APIData.container_id:
-            headers: Dict[str, str] = {
-                'Host': CarDataURLs.API_HOST,
-                'Authorization': f"Bearer {self.parent.tokens['access_token']['token']}",
-                'x-version': CarDataURLs.API_VERSION,
-                'Accept': 'application/json'
-            }
-
-            Domoticz.Debug(f'List containers.')
-            self.parent.api.Send( {'Verb':'GET', 'URL':CarDataURLs.CONTAINER_URI, 'Headers':headers} )
-
-            # Register this as a successful API call
-            self.parent.polling_handler.register_api_call()
+        else:
+            # Nothing to delete: forget the stored container and create a new one
+            erase_config_item_db(key='container')
+            APIData.container_id = None
+            self._create_container()
 
     def _get_telematic_data(self) -> None:
         """Sends an HTTP GET request to retrieve the latest telematic data for the vehicle."""
@@ -1341,6 +1379,13 @@ class BasePlugin:
         self.tokens: Dict[str, Any] = {}
         self.bmwData: Dict[str, Any] = {}
         self.streamingKeys: Dict[str, Any] = {}
+        self.streamingKeysDatim: float = 0.0
+        self.home_point: Union[Tuple[float, float], None] = None
+        # Units hidden by _hide_unused() during this run
+        self._hidden_units: set = set()
+        # Since when the OAuth2/API state machines wait for an answer (see onHeartbeat)
+        self.oauth_pending: Tuple[Any, Union[datetime, None]] = (None, None)
+        self.api_pending: Tuple[Any, Union[datetime, None]] = (None, None)
 
         # Initialize Handlers
         self.mov_handler: CarMovementHandler = CarMovementHandler()
@@ -1379,13 +1424,16 @@ class BasePlugin:
         if _IMAGE not in Images:
             Domoticz.Image(f'{_IMAGE}.zip').Create()
 
-        # Add other images
-        for image in os.listdir(Parameters['HomeFolder']):
-            if image.endswith('.zip') and image.startswith('_IMAGE') and image != f'{_IMAGE}.zip':
-                Domoticz.Image(image).Create()
-
         # Create devices
         self.create_devices()
+
+        # Home location (Setup - Settings) for the Home device
+        try:
+            home_loc: List[str] = Settings['Location'].split(';')
+            self.home_point = (float(home_loc[0]), float(home_loc[1]))
+        except (KeyError, IndexError, ValueError):
+            self.home_point = None
+            Domoticz.Error('No valid location set in Domoticz (Setup - Settings - Location): the Home device is not updated.')
 
         # Get CarData client_id and vin
         AuthenticationData.client_id = Parameters["Mode1"]
@@ -1459,10 +1507,7 @@ class BasePlugin:
         
         while datetime.now() < end_time:
             # Check all statuses safely using local references or getattr
-            mqtt_connected = False
-            if handler is not None:
-                # Use getattr to safely check the 'connected' attribute of the handler
-                mqtt_connected = getattr(handler, 'connected', False)  
+            mqtt_connected = handler.is_mqtt_connected() if handler is not None else False
             oauth_connected = oauth2.Connected() if oauth2 else False
             api_connected = api.Connected() if api else False
 
@@ -1514,6 +1559,10 @@ class BasePlugin:
         """Called periodically by Domoticz. Handles scheduling and state machine progression."""
         if self.Stop: return
 
+        # Apply what the paho (MQTT) thread received; new data updates the devices now
+        if self.mqtt_handler.process_events():
+            self.runAgainDeviceUpdate = 0
+
         self.runAgainOAuth -= 1
         if self.runAgainOAuth <= 0:
             if AuthenticationData.state_machine == Authenticate.USER_INTERACTION:
@@ -1533,6 +1582,9 @@ class BasePlugin:
                 self.mqtt_handler.is_mqtt_active()
                 self.runAgainOAuth = DomoticzConstants.MINUTE
             else:
+                # INIT, OAUTH2 or REFRESH_TOKEN: a request is on its way. Without an answer
+                # (connection closed, BMW outage) the state machine would wait forever.
+                self._check_oauth_pending()
                 self.runAgainOAuth = DomoticzConstants.MINUTE
 
         self.runAgainDeviceUpdate -= 1
@@ -1549,14 +1601,13 @@ class BasePlugin:
             new_location = self._consume_location()
             self.workaround_driving(new_location) # Workaround to deduct if vehicle is driving or not
             self.update_devices(new_location)
-            if check_activity_units_and_timeout(Devices, 7200):
-                #Domoticz.Error(f"Devices timed out! Timestamp last BMW CarData information: API: {self.polling_handler.last_call_time} - MQTT: {self.mqtt_handler.time_last_message_received}.")
-                pass
+            check_activity_units_and_timeout(Devices, 7200)
             self.runAgainDeviceUpdate = DomoticzConstants.MINUTE
 
         if AuthenticationData.state_machine == Authenticate.DONE:
             self.runAgainAPI -= 1
             if self.runAgainAPI <= 0:
+                self._check_api_pending()
                 Domoticz.Debug(f'Total API calls last 24h: {self.polling_handler.used_quota}/{self.polling_handler.DAILY_QUOTA}. Next API call at {self.polling_handler.next_call_time}.')
                 # Don't do anything if we are still busy with container management (creating/deleting)
                 if APIData.state_machine == API.GET_CONTAINER or APIData.state_machine == API.ERROR:
@@ -1570,6 +1621,41 @@ class BasePlugin:
                         else:
                             self.api_handler.poll_telematic_data()
                 self.runAgainAPI = 5 * DomoticzConstants.MINUTE
+
+    def _check_oauth_pending(self) -> None:
+        """Move a hanging OAuth2 request (no answer within _OAUTH_PENDING_TIMEOUT_SEC) to a retry."""
+        state = AuthenticationData.state_machine
+        if state not in (Authenticate.INIT, Authenticate.OAUTH2, Authenticate.REFRESH_TOKEN):
+            self.oauth_pending = (None, None)
+            return
+        if self.oauth_pending[0] != state:
+            self.oauth_pending = (state, datetime.now())
+            return
+        if (datetime.now() - self.oauth_pending[1]).total_seconds() < _OAUTH_PENDING_TIMEOUT_SEC:
+            return
+        self.oauth_pending = (None, None)
+        if state == Authenticate.REFRESH_TOKEN:
+            # Keep the refresh token (and a still working MQTT connection)
+            self.auth_handler.refresh_failed_temporarily('no answer from BMW')
+        else:
+            Domoticz.Status(f'BMW CarData authentication (state {state}) got no answer; restarting it.')
+            if self.oauth2.Connected():
+                self.oauth2.Disconnect()
+            AuthenticationData.state_machine = Authenticate.ERROR
+
+    def _check_api_pending(self) -> None:
+        """Move a container request without answer (within _API_PENDING_TIMEOUT_SEC) to the ERROR state."""
+        state = APIData.state_machine
+        if state not in (API.CREATE_CONTAINER, API.DELETE_CONTAINER):
+            self.api_pending = (None, None)
+            return
+        if self.api_pending[0] != state:
+            self.api_pending = (state, datetime.now())
+            return
+        if (datetime.now() - self.api_pending[1]).total_seconds() >= _API_PENDING_TIMEOUT_SEC:
+            Domoticz.Status(f'BMW CarData API container request (state {state}) got no answer; retrying at the next poll.')
+            self.api_pending = (None, None)
+            APIData.state_machine = API.ERROR
 
     def _consume_location(self) -> Union[List[float], None]:
         """
@@ -1594,18 +1680,25 @@ class BasePlugin:
     def workaround_driving(self, current_location: Union[List[float], None] = None) -> None:
         """Applies a calculated driving status if the 'vehicle.isMoving' key is missing from the stream."""
         if self.streamingKeys.get('Location', None):
-            if not current_location:
-                return
-            # Workaround if key "vehicle.isMoving" is not supplied... calculate if vehicle is moving
+            # Workaround if key "vehicle.isMoving" is not supplied... calculate if vehicle is moving.
+            # Also without a new location, so "moving" ends when no position arrives any more.
             current_time: datetime = datetime.now()
-            result: str = self.mov_handler.process_new_data(list(current_location), current_time)
+            result: str = self.mov_handler.process_new_data(list(current_location or []), current_time)
             Domoticz.Debug(f'Workaround for vehicle isMoving... isMoving={self.mov_handler.is_currently_moving}; last_location={self.mov_handler.last_coord}; current_location={current_location}; result={result}')
-            #if (self.mov_handler.is_currently_moving==False and len(current_location)>0) or self.mov_handler.is_currently_moving:
-            #    Domoticz.Status(f'Vehicle isMoving status: isMoving={self.mov_handler.is_currently_moving}; last_location={self.mov_handler.last_coord}; current_location={current_location}; result={result}')
-            # Use workaround if no vehicle.isMoving data coming true
-            update_device(False, Devices, Parameters['Name'], UnitIdentifiers.DRIVING,
-                          1 if self.mov_handler.is_currently_moving else 0, 
-                          100 if self.mov_handler.is_currently_moving else 0)
+            # Use workaround if no vehicle.isMoving data coming true. Without a new location
+            # only when 'Driving' is not streamed, so a streamed isMoving value is not overwritten.
+            if current_location or not self.streamingKeys.get('Driving', None):
+                update_device(False, Devices, Parameters['Name'], UnitIdentifiers.DRIVING,
+                              1 if self.mov_handler.is_currently_moving else 0, 
+                              100 if self.mov_handler.is_currently_moving else 0)
+
+    def _hide_unused(self, unit: int) -> None:
+        """Hide a device whose data is not streamed. Done once per plugin run, so it costs no
+        database write every minute and the user can still switch the device on again."""
+        if unit in self._hidden_units:
+            return
+        self._hidden_units.add(unit)
+        update_device(False, Devices, Parameters['Name'], unit, Used=0)
 
     def update_devices(self, new_location: Union[List[float], None] = None) -> None:
         """Updates all virtual devices in Domoticz based on the latest BMW data."""
@@ -1621,8 +1714,8 @@ class BasePlugin:
 
         # Update Mileage
         if not ( streaming_keys := self.streamingKeys.get('Mileage', None) ):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.MILEAGE, Used=0 )
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.MILEAGE_COUNTER, Used=0 )
+            self._hide_unused(UnitIdentifiers.MILEAGE)
+            self._hide_unused(UnitIdentifiers.MILEAGE_COUNTER)
         else:
             if status := self._get_status_from_streaming_keys('Mileage', [streaming_keys], int):
                 unit: str = self.bmwData[AuthenticationData.vin].get(streaming_keys, {}).get('unit', 'km')
@@ -1637,7 +1730,7 @@ class BasePlugin:
 
         # Update status of Doors
         if not ( streaming_keys := self.streamingKeys.get('Doors', None) ):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.DOORS, Used=0 )
+            self._hide_unused(UnitIdentifiers.DOORS)
         else:
             if status := self._get_status_from_streaming_keys('Doors', streaming_keys, ['OPEN', 'CLOSED', True, False]):
                 update_device( False, Devices, Parameters['Name'], UnitIdentifiers.DOORS,
@@ -1645,7 +1738,7 @@ class BasePlugin:
 
         # Update status of Windows
         if not ( streaming_keys := self.streamingKeys.get('Windows', None) ):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.WINDOWS, Used=0 )
+            self._hide_unused(UnitIdentifiers.WINDOWS)
         else:
             if status := self._get_status_from_streaming_keys('Windows', streaming_keys, ['OPEN', 'INTERMEDIATE', 'CLOSED']):
                 update_device( False, Devices, Parameters['Name'], UnitIdentifiers.WINDOWS,
@@ -1653,25 +1746,23 @@ class BasePlugin:
 
         # Update door lock status
         if not ( streaming_keys := self.streamingKeys.get('Locked', None) ):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.CAR, Used=0 )
+            self._hide_unused(UnitIdentifiers.CAR)
         else:
             status = self._get_status_from_streaming_keys('Locked', [streaming_keys], ['SECURED', 'LOCKED', 'UNLOCKED', 'SELECTIVELOCKED'])
             if status:
                 update_device( False, Devices, Parameters['Name'], UnitIdentifiers.CAR,
                                0 if status[0] in ['SECURED', 'LOCKED'] else 1, 0 )
             # The streaming documentation clearly indicates that this information is only sent sporadically...
-            # We "touch" the device to avoid timed-out devices 
-            elif len(status) == 0:
+            # We "touch" the device to avoid timed-out devices (status is None for an unexpected value)
+            elif status is not None and len(status) == 0:
                 touch_device(Devices, Parameters['Name'], UnitIdentifiers.CAR)
 
         # Location data is available 
         if not ( streaming_keys := self.streamingKeys.get('Location', None) ):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.HOME, Used=0 )
+            self._hide_unused(UnitIdentifiers.HOME)
         else:
-            if new_location:
-                # Parse home location from settings
-                home_loc: List[str] = Settings['Location'].split(';')
-                home_point: Tuple[float, float] = (float(home_loc[0]), float(home_loc[1]))
+            if new_location and self.home_point:
+                home_point: Tuple[float, float] = self.home_point
                 try:
                     radius: float = float(Parameters.get('Mode3') or 100)
                 except ValueError:
@@ -1687,9 +1778,10 @@ class BasePlugin:
 
         # Driving status
         if not ( streaming_keys := self.streamingKeys.get('Driving', None) ):
-            # Driving status is calculated via the workaround if not explicitly streamed
-            if not self.mov_handler.is_currently_moving:
-                 update_device( False, Devices, Parameters['Name'], UnitIdentifiers.DRIVING, Used=0 )
+            # Driving status is calculated via the workaround (workaround_driving) when only
+            # the location is streamed; hide the device only when neither key is available
+            if not self.streamingKeys.get('Location', None):
+                self._hide_unused(UnitIdentifiers.DRIVING)
         else:
             if status := self._get_status_from_streaming_keys('Driving', [streaming_keys], bool):
                 update_device(False, Devices, Parameters['Name'], UnitIdentifiers.DRIVING,
@@ -1697,7 +1789,7 @@ class BasePlugin:
 
         # Update Remaining fuel range
         if not ( streaming_keys := self.streamingKeys.get('RemainingRangeTotal', None) ):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.REMAIN_RANGE_TOTAL, Used=0 )
+            self._hide_unused(UnitIdentifiers.REMAIN_RANGE_TOTAL)
         else:
             if status := self._get_status_from_streaming_keys('RemainingRangeTotal', [streaming_keys], int):
                 unit: str = self.bmwData[AuthenticationData.vin].get(streaming_keys, {}).get('unit', 'km')
@@ -1708,7 +1800,7 @@ class BasePlugin:
 
         # Update Remaining electric range
         if not ( streaming_keys := self.streamingKeys.get('RemainingRangeElec', None) ):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.REMAIN_RANGE_ELEC, Used=0 )
+            self._hide_unused(UnitIdentifiers.REMAIN_RANGE_ELEC)
         else:
             if status := self._get_status_from_streaming_keys('RemainingRangeElec', [streaming_keys], int):
                 unit: str = self.bmwData[AuthenticationData.vin].get(streaming_keys, {}).get('unit', 'km')
@@ -1719,7 +1811,7 @@ class BasePlugin:
 
         # Update Battery Percentage
         if not ( streaming_keys := self.streamingKeys.get('BatteryLevel', None) ):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.BAT_LEVEL, Used=0 )
+            self._hide_unused(UnitIdentifiers.BAT_LEVEL)
         else:
             if status := self._get_status_from_streaming_keys('BatteryLevel', [streaming_keys], int):
                 update_device(False, Devices, Parameters['Name'], UnitIdentifiers.BAT_LEVEL,
@@ -1727,7 +1819,7 @@ class BasePlugin:
 
         # Update Electric charging status
         if not ( streaming_keys := self.streamingKeys.get('Charging', None) ):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.CHARGING, Used=0 )
+            self._hide_unused(UnitIdentifiers.CHARGING)
         else:
             if status := self._get_status_from_streaming_keys('Charging', [streaming_keys], 
                                                                ['NOCHARGING', 'INITIALIZATION', 
@@ -1741,7 +1833,7 @@ class BasePlugin:
 
         # Update Charging Time (minutes)
         if not ( streaming_keys := self.streamingKeys.get('ChargingTime', None) ):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.CHARGING_REMAINING, Used=0 )
+            self._hide_unused(UnitIdentifiers.CHARGING_REMAINING)
         else:
             if get_device_n_value(Devices, Parameters['Name'], UnitIdentifiers.CHARGING):
                 if status := self._get_status_from_streaming_keys('ChargingTime', [streaming_keys], int):
@@ -1752,7 +1844,7 @@ class BasePlugin:
 
         # Update climatization (pre-heating/cooling) status
         if not ( streaming_keys := self.streamingKeys.get('Climatization', None) ):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.CLIMATE, Used=0 )
+            self._hide_unused(UnitIdentifiers.CLIMATE)
         else:
             if status := self._get_status_from_streaming_keys('Climatization', [streaming_keys], bool):
                 update_device(False, Devices, Parameters['Name'], UnitIdentifiers.CLIMATE,
@@ -1765,7 +1857,7 @@ class BasePlugin:
         )
         if not ( streaming_keys := self.streamingKeys.get('TirePressure', None) ):
             for tire_unit in tire_units:
-                update_device( False, Devices, Parameters['Name'], tire_unit, Used=0 )
+                self._hide_unused(tire_unit)
         else:
             if (status := self._get_status_from_streaming_keys('TirePressure', streaming_keys, (int, float))) and len(status) == len(streaming_keys) == len(tire_units):
                 # BMW CarData reports tire pressure in kPa; convert to bar (1 bar = 100 kPa)
@@ -1773,25 +1865,16 @@ class BasePlugin:
                     pressure_bar = round(pressure / 100, 2)
                     update_device( False, Devices, Parameters['Name'], tire_unit, pressure_bar, pressure_bar )
 
-        # Clean up unused/legacy devices
-        if get_unit(Devices, Parameters['Name'], UnitIdentifiers.REMOTE_SERVICES):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.REMOTE_SERVICES, Used=0 )
-        if get_unit(Devices, Parameters['Name'], UnitIdentifiers.AC_LIMITS):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.AC_LIMITS, Used=0 )
-        if get_unit(Devices, Parameters['Name'], UnitIdentifiers.CHARGING_MODE):
-            update_device( False, Devices, Parameters['Name'], UnitIdentifiers.CHARGING_MODE, Used=0 )
-
 
     def _get_status_from_streaming_keys(
         self, 
         key_name: str, 
         streaming_keys: Union[str, List[str]], 
-        expected_value: Union[List[Union[str, bool]], Type], 
-        delete_key: bool = True
+        expected_value: Union[List[Union[str, bool]], Type]
         ) -> Union[List[Any], None]:
         """
         Parses all requested streaming keys for the current VIN, validates their type/value, 
-        and optionally removes them from the main data structure.
+        and removes them from the main data structure.
         """
         
         # Ensure streaming_keys is a list for uniform processing
@@ -1814,9 +1897,8 @@ class BasePlugin:
         ]
         
         # Erase streaming keys from BMWStatus
-        if delete_key:
-            for key in keys:
-                self.bmwData[AuthenticationData.vin].pop(key, None)
+        for key in keys:
+            self.bmwData[AuthenticationData.vin].pop(key, None)
         
         # Check if all return values match expected types/values
         check: bool
@@ -1829,7 +1911,6 @@ class BasePlugin:
             Domoticz.Error(f'{AuthenticationData.vin}: Streaming keys are defined in {_STREAMING_KEY_FILE} for {key_name} that do not return {expected_value}. Key {streaming_keys} gives {status}.')
             return None
             
-        #Domoticz.Debug(f'{key_name}: {status}')
         return status
 
     def _read_streaming_keys_file(self) -> bool:
@@ -1865,7 +1946,7 @@ class BasePlugin:
                 Type=113, Subtype=0, Switchtype=3, Options={'ValueUnits': 'km'}, Image=Images[_IMAGE].ID, Used=1
             ).Create()
 
-        # NOT USED: Create device for remote services
+        # Legacy device (no longer used): hide it
         if get_unit(Devices, Parameters['Name'], UnitIdentifiers.REMOTE_SERVICES):
             update_device( False, Devices, Parameters['Name'], UnitIdentifiers.REMOTE_SERVICES, Used=0 )
 
@@ -1939,11 +2020,9 @@ class BasePlugin:
                 Type=244, Subtype=73, Switchtype=0, Image=Images[_IMAGE].ID, Used=1
             ).Create()
 
-        # NOT USED: Create device for AC limitation limits
+        # Legacy devices (no longer used): hide them
         if get_unit(Devices, Parameters['Name'], UnitIdentifiers.AC_LIMITS):
             update_device( False, Devices, Parameters['Name'], UnitIdentifiers.AC_LIMITS, Used=0 )
-
-        # NOT USED:  Create device for Charging Mode
         if get_unit(Devices, Parameters['Name'], UnitIdentifiers.CHARGING_MODE):
             update_device( False, Devices, Parameters['Name'], UnitIdentifiers.CHARGING_MODE, Used=0 )
 
