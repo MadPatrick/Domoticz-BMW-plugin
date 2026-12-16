@@ -192,6 +192,53 @@ class MqttDataTests(PluginTestCase):
         self.assertEqual(self.unit(self.U.HOME).nValue, 1)
 
 
+    def test_arriving_home_switches_driving_off(self):
+        client = self.start_connected()
+        client.fake_message(self.msg({LAT: {'value': 52.5}, LON: {'value': 5.0},
+                                      'vehicle.isMoving': {'value': True}}))
+        self.hb()
+        self.assertEqual(self.unit(self.U.HOME).nValue, 0)
+        self.assertEqual(self.unit(self.U.DRIVING).nValue, 1)
+        # Parked at home two minutes later: BMW sends the position, but no isMoving=false yet
+        self.P.mov_handler.last_timestamp -= timedelta(minutes=2)
+        client.fake_message(self.msg({LAT: {'value': 52.0}, LON: {'value': 5.0}}))
+        self.P.runAgainDeviceUpdate = 0
+        self.hb()
+        self.assertEqual(self.unit(self.U.HOME).nValue, 1)
+        self.assertEqual(self.unit(self.U.DRIVING).nValue, 0)
+
+    def test_leaving_home_keeps_streamed_driving_on(self):
+        client = self.start_connected()
+        client.fake_message(self.msg({LAT: {'value': 52.0}, LON: {'value': 5.0}}))
+        self.hb()
+        client.fake_message(self.msg({LAT: {'value': 52.5}, LON: {'value': 5.0},
+                                      'vehicle.isMoving': {'value': True}}))
+        self.P.runAgainDeviceUpdate = 0
+        self.hb()
+        self.assertEqual(self.unit(self.U.HOME).nValue, 0)
+        self.assertEqual(self.unit(self.U.DRIVING).nValue, 1)
+
+
+class MovementHandlerTests(PluginTestCase):
+
+    def test_position_after_long_gap_is_not_moving(self):
+        self.plugin.onStart()
+        h = self.plugin.CarMovementHandler()
+        t0 = datetime.now()
+        h.process_new_data([52.5, 5.0], t0)
+        # 20 km further, two hours later: the car has driven, but is parked now
+        h.process_new_data([52.32, 5.0], t0 + timedelta(hours=2))
+        self.assertFalse(h.is_currently_moving)
+
+    def test_two_close_positions_with_speed_are_moving(self):
+        self.plugin.onStart()
+        h = self.plugin.CarMovementHandler()
+        t0 = datetime.now()
+        h.process_new_data([52.5, 5.0], t0)
+        h.process_new_data([52.51, 5.0], t0 + timedelta(seconds=60))
+        self.assertTrue(h.is_currently_moving)
+
+
 class NoLocationTests(PluginTestCase):
     location = ''
 
