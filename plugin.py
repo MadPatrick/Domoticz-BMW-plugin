@@ -8,14 +8,14 @@ It uses the offical BMW's API (CarData) and creates
 corresponding devices in Domoticz.
 
 Author: Filip Demaertelaere
-Version: 5.3.0
+Version: 5.4.0
 License: MIT
 """
 """
-<plugin key="Bmw" name="BMW CarData" author="Filip Demaertelaere" version="5.3.0" externallink="https://github.com/FilipDem/Domoticz-BMW-plugin">
+<plugin key="Bmw" name="BMW CarData" author="Filip Demaertelaere" version="5.4.0" externallink="https://github.com/FilipDem/Domoticz-BMW-plugin">
     <description>
         <h2>BMW CarData Plugin</h2>
-        <p>Version 5.3.0</p>
+        <p>Version 5.4.0</p>
         <br/>
         <h2>Introduction</h2>
         <p>The BMW CarData plugin provides a robust and seamless integration of your BMW vehicle with the Domoticz home automation system, essentially transforming Domoticz into a comprehensive command center for your car.</p>
@@ -215,6 +215,15 @@ class CarMovementHandler:
         # Prevent division by zero if timestamps are identical (or too close)
         if delta_t < 2: 
             return "MOVEMENT_STATUS_SAME" # Not enough time passed to measure movement
+
+        # A position after a long silence says nothing about the speed now: BMW often only
+        # sends a position when the car is parked. Averaging over hours would report
+        # "moving" for a car that just parked, so treat it as a stop instead.
+        if delta_t >= self.STOP_TIME_THRESHOLD_SEC:
+            self.last_coord = location
+            self.last_timestamp = current_timestamp_sec
+            self.mark_parked(current_timestamp_sec)
+            return "STOPPED (New position after a long gap)"
         Domoticz.Debug(f'Calculate distance with last location {self.last_coord} and current location {location}')
         delta_d: float = get_distance(self.last_coord, location, unit='m')
 
@@ -251,6 +260,12 @@ class CarMovementHandler:
                     # For the user, this should still be considered "Moving" or "In Transit"
                     self.is_currently_moving = True
                     return "MOVING (Traffic Jam/Long Red Light)"
+
+    def mark_parked(self, timestamp: datetime) -> None:
+        """Mark the car as parked, e.g. when it arrives home."""
+        self.is_currently_moving = False
+        self.velocity = 0.0
+        self.stop_start_time = timestamp - timedelta(seconds=self.STOP_TIME_THRESHOLD_SEC)
 
 class PollingHandler:
     """Manages the API polling quota using a sliding 24-hour window."""
@@ -1773,8 +1788,17 @@ class BasePlugin:
                 distance: float = get_distance(new_location, home_point, 'm')
                 Domoticz.Debug(f'Distance from home: {distance:.0f} m (radius {radius:.0f} m)')
                 is_home: bool = distance <= radius
+                home_unit = get_unit(Devices, Parameters['Name'], UnitIdentifiers.HOME)
+                arrived_home: bool = is_home and home_unit is not None and home_unit.nValue == 0
                 update_device(False, Devices, Parameters['Name'], UnitIdentifiers.HOME,
                               1 if is_home else 0, int(round(100 * (1 - distance / radius))) if is_home else 0)
+                if arrived_home:
+                    # BMW often reports "not moving" only much later (with the next API poll).
+                    # A car that has just arrived home is parked, so switch Driving off now.
+                    # A streamed isMoving value in the same update still wins below.
+                    Domoticz.Debug('Car arrived home: Driving switched off.')
+                    self.mov_handler.mark_parked(datetime.now())
+                    update_device(False, Devices, Parameters['Name'], UnitIdentifiers.DRIVING, 0, 0)
 
         # Driving status
         if not ( streaming_keys := self.streamingKeys.get('Driving', None) ):

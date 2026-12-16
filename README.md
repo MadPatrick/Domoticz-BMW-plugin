@@ -176,6 +176,7 @@ The file `Bmw_keys_streaming.json` maps the BMW CarData streaming keys to the im
 
 ### 5.1 Tips
 * You can create a small script to activate other Domoticz devices once the car is detected as "Home" (geofencing). This is useful for getting your house ready before you arrive.
+* BMW often reports that the car stopped moving only with the next API poll (up to about 40 minutes later). When the car arrives home (enters the home radius), the plugin switches the "Driving" device off right away.
 
 ### 5.2 Privacy
 * The **"Home" (geofencing)** function uses the car's geolocation.
