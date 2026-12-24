@@ -8,14 +8,14 @@ It uses the offical BMW's API (CarData) and creates
 corresponding devices in Domoticz.
 
 Author: Filip Demaertelaere
-Version: 5.4.0
+Version: 5.4.1
 License: MIT
 """
 """
-<plugin key="Bmw" name="BMW CarData" author="Filip Demaertelaere" version="5.4.0" externallink="https://github.com/FilipDem/Domoticz-BMW-plugin">
+<plugin key="Bmw" name="BMW CarData" author="Filip Demaertelaere" version="5.4.1" externallink="https://github.com/FilipDem/Domoticz-BMW-plugin">
     <description>
         <h2>BMW CarData Plugin</h2>
-        <p>Version 5.4.0</p>
+        <p>Version 5.4.1</p>
         <br/>
         <h2>Introduction</h2>
         <p>The BMW CarData plugin provides a robust and seamless integration of your BMW vehicle with the Domoticz home automation system, essentially transforming Domoticz into a comprehensive command center for your car.</p>
@@ -674,6 +674,15 @@ class MqttClientHandler:
                 new_data = True
             elif kind == 'mqtt_update':
                 self.parent.polling_handler.register_mqtt_update()
+            elif kind == 'connected':
+                self.connection_errors = 0
+                self.connect_started_at = None
+                if self.broker_errors:
+                    Domoticz.Status(f'BMW CarData MQTT connection restored after {self.broker_errors} refused connection attempt(s).')
+                    self.broker_errors = 0
+            elif kind == 'refused':
+                _, rc, reason_string = event
+                self._handle_refusal(rc, reason_string)
             elif kind == 'cleanup':
                 _, client = event
                 if self.mqtt_client is client:
@@ -698,11 +707,8 @@ class MqttClientHandler:
         # Success
         if rc == 0:
             Domoticz.Debug(f'Connected to MQTT broker successfully with userdata: {userdata} - flags: {flags} - rc: {rc} - properties: {properties}')
-            self.connection_errors = 0
-            self.connect_started_at = None
-            if self.broker_errors:
-                Domoticz.Status(f'BMW CarData MQTT connection restored after {self.broker_errors} refused connection attempt(s).')
-                self.broker_errors = 0
+            # Counters are reset on the main thread (process_events)
+            self.events.put(('connected',))
 
             if hasattr(flags, 'session_present') and flags.session_present:
                 Domoticz.Debug('Subscriptions were kept by BMW CarData MQTT broker: no need to resubscribe!')
@@ -719,34 +725,45 @@ class MqttClientHandler:
             time_until_expiry: timedelta = expires_at - datetime.now()
             Domoticz.Debug(f'ID token expires in: {time_until_expiry}')
 
-        # Bad username/password, Not authorized, Quota exceeded
-        elif rc in (134, 135, 151):
-            # Stop this client; the main thread cleans it up (never from the paho thread)
-            self._request_cleanup(client)
-            Domoticz.Error(f'BMW CarData MQTT connection error ({rc}): refreshing tokens to reconnect...')
-            AuthenticationData.state_machine = Authenticate.ERROR
-            
         else:
-            # Broker refused the connection for another reason (e.g. 131 'Implementation specific error').
-            # This is mostly a temporary problem at the BMW side: retry sooner and back off on repeated refusals.
-            self.broker_errors += 1
-            pause_min: int = self.BROKER_ERROR_BACKOFF_MIN[min(self.broker_errors, len(self.BROKER_ERROR_BACKOFF_MIN)) - 1]
-            self.time_next_connect_after_critical_disconnect = datetime.now() + timedelta(minutes=pause_min)
+            # Refused by the broker. Handled on the main thread (process_events): the paho
+            # thread never changes the plugin state. Then stop this client.
             reason_string = getattr(properties, 'ReasonString', None) if properties else None
-            rc_value = getattr(rc, 'value', rc)
-            # Stop this client; the main thread cleans it up (never from the paho thread)
+            self.events.put(('refused', rc, reason_string))
             self._request_cleanup(client)
-            log_msg: str = (f"BMW CarData MQTT broker refused connection #{self.broker_errors} ({rc}, code {rc_value}"
-                            f"{f' - {reason_string}' if reason_string else ''}). "
-                            f"Waiting {pause_min} minutes to reconnect until {self.time_next_connect_after_critical_disconnect:%Y-%m-%d %H:%M:%S}. "
-                            f"Additional token information: {self.parent.auth_handler.tokens_expiry}.")
-            if self.broker_errors == 1:
-                # A single refusal is usually a temporary BMW server issue; only escalate when it repeats
-                Domoticz.Status(f'{log_msg} Probably a temporary BMW server problem.')
-            else:
-                Domoticz.Error(log_msg)
-            if self.broker_errors == self.BROKER_ERROR_HINT_COUNT:
-                Domoticz.Error('BMW CarData MQTT broker keeps refusing the connection. If this persists for hours, create a new client-ID in the BMW/Mini CarData portal and update the plugin settings.')
+
+    def _handle_refusal(self, rc: Any, reason_string: Union[str, None]) -> None:
+        """Main thread: the broker refused the connection. Always wait before reconnecting."""
+        self.broker_errors += 1
+        pause_min: int = self.BROKER_ERROR_BACKOFF_MIN[min(self.broker_errors, len(self.BROKER_ERROR_BACKOFF_MIN)) - 1]
+        self.time_next_connect_after_critical_disconnect = datetime.now() + timedelta(minutes=pause_min)
+        rc_value = getattr(rc, 'value', rc)
+        until: str = f'{self.time_next_connect_after_critical_disconnect:%Y-%m-%d %H:%M:%S}'
+
+        # Bad username/password or not authorized: get fresh tokens (once), then wait the pause
+        if rc_value in (134, 135):
+            Domoticz.Error(f'BMW CarData MQTT connection error ({rc}): refreshing tokens, reconnecting after {pause_min} minutes ({until}).')
+            AuthenticationData.state_machine = Authenticate.ERROR
+            return
+
+        # Quota exceeded: new tokens do not help, only waiting does
+        if rc_value == 151:
+            Domoticz.Error(f'BMW CarData MQTT quota exceeded ({rc}): waiting {pause_min} minutes to reconnect until {until}.')
+            return
+
+        # Another reason (e.g. 131 'Implementation specific error'). This is mostly a
+        # temporary problem at the BMW side: retry sooner and back off on repeated refusals.
+        log_msg: str = (f"BMW CarData MQTT broker refused connection #{self.broker_errors} ({rc}, code {rc_value}"
+                        f"{f' - {reason_string}' if reason_string else ''}). "
+                        f"Waiting {pause_min} minutes to reconnect until {until}. "
+                        f"Additional token information: {self.parent.auth_handler.tokens_expiry}.")
+        if self.broker_errors == 1:
+            # A single refusal is usually a temporary BMW server issue; only escalate when it repeats
+            Domoticz.Status(f'{log_msg} Probably a temporary BMW server problem.')
+        else:
+            Domoticz.Error(log_msg)
+        if self.broker_errors == self.BROKER_ERROR_HINT_COUNT:
+            Domoticz.Error('BMW CarData MQTT broker keeps refusing the connection. If this persists for hours, create a new client-ID in the BMW/Mini CarData portal and update the plugin settings.')
 
     def onMqttMessage(self, 
         client: mqtt.Client,
@@ -1541,6 +1558,9 @@ class BasePlugin:
         if Connection == self.oauth2:
             if Status == 0:
                 self.auth_handler.on_connect()
+            elif AuthenticationData.state_machine == Authenticate.REFRESH_TOKEN:
+                # Routine refresh: keep the tokens and a still working MQTT connection
+                self.auth_handler.refresh_failed_temporarily(f'connection error: {Description}')
             else:
                 Domoticz.Debug(f'OAuth2 connection error ({Description}). Trying again in 1 minute...')
                 AuthenticationData.state_machine = Authenticate.ERROR
@@ -1700,9 +1720,10 @@ class BasePlugin:
             current_time: datetime = datetime.now()
             result: str = self.mov_handler.process_new_data(list(current_location or []), current_time)
             Domoticz.Debug(f'Workaround for vehicle isMoving... isMoving={self.mov_handler.is_currently_moving}; last_location={self.mov_handler.last_coord}; current_location={current_location}; result={result}')
-            # Use workaround if no vehicle.isMoving data coming true. Without a new location
-            # only when 'Driving' is not streamed, so a streamed isMoving value is not overwritten.
-            if current_location or not self.streamingKeys.get('Driving', None):
+            # Only when 'Driving' (vehicle.isMoving) is not streamed: BMW sends isMoving only on
+            # a change, so a calculated value would overwrite the streamed one until the next
+            # change. Arriving home still switches Driving off (see update_devices).
+            if not self.streamingKeys.get('Driving', None):
                 update_device(False, Devices, Parameters['Name'], UnitIdentifiers.DRIVING,
                               1 if self.mov_handler.is_currently_moving else 0, 
                               100 if self.mov_handler.is_currently_moving else 0)

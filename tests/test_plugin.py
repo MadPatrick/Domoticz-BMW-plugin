@@ -219,6 +219,19 @@ class MqttDataTests(PluginTestCase):
         self.assertEqual(self.unit(self.U.DRIVING).nValue, 1)
 
 
+    def test_location_without_is_moving_keeps_streamed_driving(self):
+        client = self.start_connected()
+        client.fake_message(self.msg({'vehicle.isMoving': {'value': True}}))
+        self.hb()
+        self.assertEqual(self.unit(self.U.DRIVING).nValue, 1)
+        # Ten minutes later a position away from home, without a new isMoving value
+        self.P.mov_handler.last_timestamp -= timedelta(minutes=10)
+        client.fake_message(self.msg({LAT: {'value': 52.5}, LON: {'value': 5.0}}))
+        self.P.runAgainDeviceUpdate = 0
+        self.hb()
+        self.assertEqual(self.unit(self.U.HOME).nValue, 0)
+        self.assertEqual(self.unit(self.U.DRIVING).nValue, 1)
+
 class MovementHandlerTests(PluginTestCase):
 
     def test_position_after_long_gap_is_not_moving(self):
@@ -301,6 +314,19 @@ class TokenRefreshTests(PluginTestCase):
         self.assertEqual(self.state(), self.A.DONE)
 
 
+    def test_connection_error_during_refresh_keeps_mqtt(self):
+        self.start_connected()
+        self.assertTrue(self.P.mqtt_handler.is_mqtt_connected())
+        self.expire_id_token()
+        oauth2 = self.P.oauth2
+        oauth2._connected = False
+        oauth2.Connect = lambda: self.plugin.onConnect(oauth2, 1, 'DNS failure')
+        for _ in range(2):
+            self.P.runAgainOAuth = 0
+            self.hb()
+        self.assertTrue(self.P.mqtt_handler.is_mqtt_connected())
+        self.assertNotIn(self.state(), (self.A.OAUTH2, self.A.USER_INTERACTION))
+
 class MqttReconnectTests(PluginTestCase):
 
     def test_drop_reconnects_and_late_callback_keeps_new_client(self):
@@ -336,6 +362,37 @@ class MqttReconnectTests(PluginTestCase):
         self.hb()
         self.assertIsNot(fakemqtt.CLIENTS[-1], first)
 
+
+    def _refuse_for(self, rc, minutes):
+        """Refuse every new connection with rc for the given number of minutes."""
+        client = self.start_connected()
+        client.fake_connack(rc)
+        refused = {id(client)}
+        for _ in range(minutes):
+            self.hb(6)
+            if self.state() == self.A.REFRESH_TOKEN:
+                self.tokens_reply('200')
+            newest = fakemqtt.CLIENTS[-1]
+            if id(newest) not in refused:
+                refused.add(id(newest))
+                newest.fake_connack(rc)
+        return client
+
+    def test_repeated_auth_refusal_backs_off(self):
+        self._refuse_for(135, 10)
+        # Without back-off this was a token refresh and a new connection every minute
+        self.assertLessEqual(len(fakemqtt.CLIENTS), 2)
+
+    def test_repeated_quota_refusal_backs_off(self):
+        self._refuse_for(151, 10)
+        self.assertLessEqual(len(fakemqtt.CLIENTS), 2)
+
+    def test_refusal_is_handled_on_the_main_thread(self):
+        client = self.start_connected()
+        client.fake_connack(135)
+        self.assertEqual(self.state(), self.A.DONE, 'paho thread must not change the state')
+        self.hb()
+        self.assertEqual(self.state(), self.A.ERROR)
 
 class ApiTests(PluginTestCase):
 
